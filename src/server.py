@@ -2,11 +2,27 @@ import json
 import os
 import signal
 import sys
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+from prometheus_client import CONTENT_TYPE_LATEST, Counter, Histogram, generate_latest
 
 NOTES = ["buy milk", "learn docker", "write ci"]
 GREETING = os.environ.get("GREETING", "Hello from notes service")
 API_KEY = os.environ.get("API_KEY", "")
+
+# A counter only ever goes up: how many requests were served.
+REQUESTS = Counter("http_requests_total", "Requests served, by method, route and status code.",
+                   ["method", "route", "code"])
+
+# A histogram sorts each duration into buckets, so a percentile (p95) can be computed later,
+# and added up across Pods. An average would hide the one slow request in a hundred.
+DURATION = Histogram("http_request_duration_seconds", "Time to answer a request, in seconds.",
+                     ["method", "route"])
+
+# The route label comes from a small, fixed set. Any other path becomes "unmatched",
+# so /notes/42 or a scanner's /wp-admin never creates a new time series.
+ROUTES = {"/", "/healthz", "/notes", "/metrics"}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -19,15 +35,39 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def do_GET(self):
+        start = time.perf_counter()
+        code = self._route()
+        seconds = time.perf_counter() - start
+        route = self.path if self.path in ROUTES else "unmatched"
+        REQUESTS.labels("GET", route, str(code)).inc()
+        DURATION.labels("GET", route).observe(seconds)
+        print(json.dumps({"level": "info", "msg": "request", "method": "GET", "route": route,
+                          "status": code, "duration_s": round(seconds, 4)}), flush=True)
+
+    def _route(self):
         if self.path == "/":
             self._send(200, f"{GREETING}\n")
-        elif self.path == "/healthz":
+            return 200
+        if self.path == "/healthz":
             self._send(200, "ok\n")
-        elif self.path == "/notes":
+            return 200
+        if self.path == "/notes":
             body = json.dumps({"count": len(NOTES), "notes": NOTES})
             self._send(200, body, "application/json")
-        else:
-            self._send(404, "not found\n")
+            return 200
+        if self.path == "/metrics":
+            data = generate_latest()
+            self.send_response(200)
+            self.send_header("Content-Type", CONTENT_TYPE_LATEST)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return 200
+        self._send(404, "not found\n")
+        return 404
+
+    def log_message(self, *args):
+        pass  # the JSON line in do_GET replaces the default access log
 
 
 def make_server(port):
